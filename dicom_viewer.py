@@ -87,6 +87,7 @@ class ImagePanel:
         self.display_image = None
         self.photo_image = None
         self.is_dragging = False
+        self.is_panning = False
         self.last_x = 0
         self.last_y = 0
         self.scale_factor = 1.0
@@ -94,6 +95,15 @@ class ImagePanel:
         self.offset_y = 0
         self.is_temp_displaying = False
         self.saved_dicom = None
+        
+        self.zoom_level = 1.0
+        self.pan_offset_x = 0.0
+        self.pan_offset_y = 0.0
+        self.base_scale_factor = 1.0
+        
+        self.on_zoom_callback = None
+        self.on_pan_callback = None
+        self.sibling_panel = None
         
         self._create_widgets()
         self._bind_events()
@@ -125,6 +135,9 @@ class ImagePanel:
         
         self.reset_button = tk.Button(self.button_frame, text='重置窗宽窗位', command=self.reset_window, bg='#4a4a4a', fg='white', relief=tk.FLAT)
         self.reset_button.pack(side=tk.LEFT, padx=5)
+        
+        self.reset_view_button = tk.Button(self.button_frame, text='重置视图', command=self.reset_view, bg='#4a4a4a', fg='white', relief=tk.FLAT)
+        self.reset_view_button.pack(side=tk.LEFT, padx=5)
 
     def _bind_events(self):
         self.canvas.bind('<Button-1>', self._on_mouse_down)
@@ -133,42 +146,97 @@ class ImagePanel:
         self.canvas.bind('<Motion>', self._on_mouse_move)
         self.canvas.bind('<Leave>', self._on_mouse_leave)
         self.canvas.bind('<Configure>', self._on_resize)
+        self.canvas.bind('<MouseWheel>', self._on_mouse_wheel)
 
     def _on_mouse_down(self, event):
         if self.dicom_image.image_array is None:
             return
-        self.is_dragging = True
+        
+        state = event.state
+        ctrl_pressed = (state & 0x4) != 0
+        
+        if ctrl_pressed:
+            self.is_panning = True
+            self.is_dragging = False
+            self.canvas.config(cursor='hand1')
+        else:
+            self.is_dragging = True
+            self.is_panning = False
+            self.canvas.config(cursor='fleur')
+        
         self.last_x = event.x
         self.last_y = event.y
-        self.canvas.config(cursor='fleur')
 
     def _on_mouse_drag(self, event):
-        if not self.is_dragging or self.dicom_image.image_array is None:
+        if self.dicom_image.image_array is None:
             return
         
-        dx = event.x - self.last_x
-        dy = event.y - self.last_y
-        
-        self.last_x = event.x
-        self.last_y = event.y
-        
-        wc_factor = 5.0
-        ww_factor = 10.0
-        
-        new_center = self.dicom_image.current_window_center + (dy * wc_factor)
-        new_width = self.dicom_image.current_window_width + (dx * ww_factor)
-        
-        new_width = max(1, new_width)
-        
-        self.dicom_image.current_window_center = new_center
-        self.dicom_image.current_window_width = new_width
-        
-        self._update_display()
-        self._update_window_info()
+        if self.is_panning:
+            dx = event.x - self.last_x
+            dy = event.y - self.last_y
+            
+            self.last_x = event.x
+            self.last_y = event.y
+            
+            self.pan_offset_x += dx
+            self.pan_offset_y += dy
+            
+            if self.on_pan_callback:
+                self.on_pan_callback(dx, dy, self)
+            elif self.sibling_panel and not self.sibling_panel.is_panning:
+                self.sibling_panel.set_pan_offset(self.pan_offset_x, self.pan_offset_y)
+            
+            self._update_display()
+            
+        elif self.is_dragging:
+            dx = event.x - self.last_x
+            dy = event.y - self.last_y
+            
+            self.last_x = event.x
+            self.last_y = event.y
+            
+            wc_factor = 5.0
+            ww_factor = 10.0
+            
+            new_center = self.dicom_image.current_window_center + (dy * wc_factor)
+            new_width = self.dicom_image.current_window_width + (dx * ww_factor)
+            
+            new_width = max(1, new_width)
+            
+            self.dicom_image.current_window_center = new_center
+            self.dicom_image.current_window_width = new_width
+            
+            self._update_display()
+            self._update_window_info()
 
     def _on_mouse_up(self, event):
         self.is_dragging = False
+        self.is_panning = False
         self.canvas.config(cursor='cross')
+
+    def _on_mouse_wheel(self, event):
+        if self.dicom_image.image_array is None:
+            return
+        
+        delta = event.delta
+        zoom_factor = 1.1
+        
+        if delta > 0:
+            new_zoom = self.zoom_level * zoom_factor
+        else:
+            new_zoom = self.zoom_level / zoom_factor
+        
+        new_zoom = max(0.1, min(10.0, new_zoom))
+        
+        if new_zoom != self.zoom_level:
+            self.zoom_level = new_zoom
+            
+            if self.on_zoom_callback:
+                self.on_zoom_callback(self.zoom_level, self)
+            elif self.sibling_panel:
+                self.sibling_panel.set_zoom_level(self.zoom_level)
+            
+            self._update_display()
 
     def _on_mouse_move(self, event):
         if self.dicom_image.image_array is None:
@@ -177,11 +245,19 @@ class ImagePanel:
         canvas_width = self.canvas.winfo_width()
         canvas_height = self.canvas.winfo_height()
         
-        display_width = self.cols * self.scale_factor
-        display_height = self.rows * self.scale_factor
+        effective_scale = self.base_scale_factor * self.zoom_level
         
-        img_x = int((event.x - (canvas_width - display_width) / 2) / self.scale_factor)
-        img_y = int((event.y - (canvas_height - display_height) / 2) / self.scale_factor)
+        display_width = self.cols * effective_scale
+        display_height = self.rows * effective_scale
+        
+        center_x = canvas_width / 2 + self.pan_offset_x
+        center_y = canvas_height / 2 + self.pan_offset_y
+        
+        img_left = center_x - display_width / 2
+        img_top = center_y - display_height / 2
+        
+        img_x = int((event.x - img_left) / effective_scale)
+        img_y = int((event.y - img_top) / effective_scale)
         
         pixel_value = self.dicom_image.get_pixel_value(img_x, img_y)
         if pixel_value is not None:
@@ -214,23 +290,33 @@ class ImagePanel:
         canvas_ratio = canvas_height / canvas_width
         
         if img_ratio > canvas_ratio:
-            display_height = canvas_height - 20
-            display_width = int(display_height / img_ratio)
+            base_display_height = canvas_height - 20
+            base_display_width = int(base_display_height / img_ratio)
         else:
-            display_width = canvas_width - 20
-            display_height = int(display_width * img_ratio)
+            base_display_width = canvas_width - 20
+            base_display_height = int(base_display_width * img_ratio)
         
-        self.scale_factor = display_width / self.cols
+        self.base_scale_factor = base_display_width / self.cols
+        
+        effective_scale = self.base_scale_factor * self.zoom_level
+        
+        display_width = int(self.cols * effective_scale)
+        display_height = int(self.rows * effective_scale)
         
         pil_image = pil_image.resize((display_width, display_height), Image.Resampling.LANCZOS)
+        
+        self.scale_factor = effective_scale
         
         self.display_image = pil_image
         self.photo_image = ImageTk.PhotoImage(pil_image)
         
         self.canvas.delete('all')
         
-        x = (canvas_width - display_width) // 2
-        y = (canvas_height - display_height) // 2
+        center_x = canvas_width / 2 + self.pan_offset_x
+        center_y = canvas_height / 2 + self.pan_offset_y
+        
+        x = int(center_x - display_width / 2)
+        y = int(center_y - display_height / 2)
         
         self.offset_x = x
         self.offset_y = y
@@ -269,6 +355,10 @@ class ImagePanel:
             self.original_dicom.rows = self.dicom_image.rows
             self.original_dicom.cols = self.dicom_image.cols
             
+            self.zoom_level = 1.0
+            self.pan_offset_x = 0.0
+            self.pan_offset_y = 0.0
+            
             self._update_display()
             self._update_window_info()
             return True
@@ -282,6 +372,35 @@ class ImagePanel:
         self.dicom_image.reset_window()
         self._update_display()
         self._update_window_info()
+
+    def reset_view(self):
+        if self.dicom_image.image_array is None:
+            return
+        
+        self.zoom_level = 1.0
+        self.pan_offset_x = 0.0
+        self.pan_offset_y = 0.0
+        
+        if self.sibling_panel:
+            self.sibling_panel.zoom_level = 1.0
+            self.sibling_panel.pan_offset_x = 0.0
+            self.sibling_panel.pan_offset_y = 0.0
+            self.sibling_panel._update_display()
+        
+        self._update_display()
+
+    def set_zoom_level(self, zoom_level):
+        if self.dicom_image.image_array is None:
+            return
+        self.zoom_level = max(0.1, min(10.0, zoom_level))
+        self._update_display()
+
+    def set_pan_offset(self, pan_x, pan_y):
+        if self.dicom_image.image_array is None:
+            return
+        self.pan_offset_x = pan_x
+        self.pan_offset_y = pan_y
+        self._update_display()
 
     def copy_from(self, other_panel):
         if other_panel.dicom_image.image_array is None:
@@ -334,7 +453,9 @@ class ImagePanel:
             'min_value': self.dicom_image.min_value,
             'max_value': self.dicom_image.max_value,
             'rows': self.dicom_image.rows,
-            'cols': self.dicom_image.cols
+            'cols': self.dicom_image.cols,
+            'panel_rows': self.rows,
+            'panel_cols': self.cols
         }
         
         self.dicom_image.raw_data = other_panel.dicom_image.raw_data.copy()
@@ -347,6 +468,9 @@ class ImagePanel:
         self.dicom_image.max_value = other_panel.dicom_image.max_value
         self.dicom_image.rows = other_panel.dicom_image.rows
         self.dicom_image.cols = other_panel.dicom_image.cols
+        
+        self.rows = other_panel.rows
+        self.cols = other_panel.cols
         
         self.is_temp_displaying = True
         self._update_display()
@@ -367,6 +491,9 @@ class ImagePanel:
         self.dicom_image.max_value = self.saved_dicom['max_value']
         self.dicom_image.rows = self.saved_dicom['rows']
         self.dicom_image.cols = self.saved_dicom['cols']
+        
+        self.rows = self.saved_dicom['panel_rows']
+        self.cols = self.saved_dicom['panel_cols']
         
         self.is_temp_displaying = False
         self.saved_dicom = None
@@ -416,6 +543,9 @@ class DicomViewer:
         
         self.right_panel = ImagePanel(self.image_frame, '对比图')
         self.right_panel.frame.pack(side=tk.LEFT, padx=10, pady=10, fill=tk.BOTH, expand=True)
+        
+        self.left_panel.sibling_panel = self.right_panel
+        self.right_panel.sibling_panel = self.left_panel
         
         self._create_status_bar()
 
@@ -524,7 +654,7 @@ class DicomViewer:
         
         self.help_hint = tk.Label(
             self.status_frame,
-            text='操作提示: 拖动调节窗宽(左右)/窗位(上下) | 悬停显像素 | 按住箭头临时对比',
+            text='操作提示: 左键拖动调窗宽窗位 | Ctrl+左键拖动平移 | 滚轮缩放 | 两侧同步',
             bg='#2b2b2b',
             fg='#888888',
             font=('Arial', 9),
@@ -555,17 +685,32 @@ class DicomViewer:
 - 鼠标左键按住并上下拖动：调节窗位
 - 点击"重置窗宽窗位"按钮恢复默认值
 
+【缩放功能】
+- 鼠标滚轮向上：放大图像
+- 鼠标滚轮向下：缩小图像
+- 缩放范围：0.1x ~ 10x
+- 两侧图像同步缩放
+
+【平移功能】
+- 按住Ctrl键 + 鼠标左键拖动：平移图像
+- 两侧图像同步平移
+- 点击"重置视图"按钮恢复原始位置和缩放
+
 【像素值显示】
-- 鼠标悬停在图像上时，状态栏会显示当前像素值
+- 鼠标悬停在图像上时，会显示当前像素值
 
 【对比功能】
 - 按住中间的箭头按钮临时显示对比：
   → 箭头（按住）：在对比图区域临时显示原图，松开恢复
   ← 箭头（按住）：在原图区域临时显示对比图，松开恢复
 - 鼠标离开箭头按钮也会自动恢复原显示
+- 缩放和平移状态会保持不变
 
-【快捷键】
-- 无特殊快捷键，所有操作通过鼠标完成'''
+【操作快捷键】
+- 左键拖动：调节窗宽窗位
+- Ctrl+左键拖动：平移图像
+- 滚轮：缩放图像
+- 所有操作两侧同步'''
         
         messagebox.showinfo('使用说明', help_text)
 
