@@ -92,6 +92,8 @@ class ImagePanel:
         self.scale_factor = 1.0
         self.offset_x = 0
         self.offset_y = 0
+        self.is_temp_displaying = False
+        self.saved_dicom = None
         
         self._create_widgets()
         self._bind_events()
@@ -314,6 +316,63 @@ class ImagePanel:
         self._update_display()
         self._update_window_info()
 
+    def temp_display_from(self, other_panel):
+        if other_panel.dicom_image.image_array is None:
+            return False
+        if self.dicom_image.image_array is None:
+            return False
+        if self.is_temp_displaying:
+            return False
+        
+        self.saved_dicom = {
+            'raw_data': self.dicom_image.raw_data.copy(),
+            'image_array': self.dicom_image.image_array.copy(),
+            'original_window_center': self.dicom_image.original_window_center,
+            'original_window_width': self.dicom_image.original_window_width,
+            'current_window_center': self.dicom_image.current_window_center,
+            'current_window_width': self.dicom_image.current_window_width,
+            'min_value': self.dicom_image.min_value,
+            'max_value': self.dicom_image.max_value,
+            'rows': self.dicom_image.rows,
+            'cols': self.dicom_image.cols
+        }
+        
+        self.dicom_image.raw_data = other_panel.dicom_image.raw_data.copy()
+        self.dicom_image.image_array = other_panel.dicom_image.image_array.copy()
+        self.dicom_image.original_window_center = other_panel.dicom_image.original_window_center
+        self.dicom_image.original_window_width = other_panel.dicom_image.original_window_width
+        self.dicom_image.current_window_center = other_panel.dicom_image.current_window_center
+        self.dicom_image.current_window_width = other_panel.dicom_image.current_window_width
+        self.dicom_image.min_value = other_panel.dicom_image.min_value
+        self.dicom_image.max_value = other_panel.dicom_image.max_value
+        self.dicom_image.rows = other_panel.dicom_image.rows
+        self.dicom_image.cols = other_panel.dicom_image.cols
+        
+        self.is_temp_displaying = True
+        self._update_display()
+        self._update_window_info()
+        return True
+
+    def restore_original_display(self):
+        if not self.is_temp_displaying or self.saved_dicom is None:
+            return
+        
+        self.dicom_image.raw_data = self.saved_dicom['raw_data']
+        self.dicom_image.image_array = self.saved_dicom['image_array']
+        self.dicom_image.original_window_center = self.saved_dicom['original_window_center']
+        self.dicom_image.original_window_width = self.saved_dicom['original_window_width']
+        self.dicom_image.current_window_center = self.saved_dicom['current_window_center']
+        self.dicom_image.current_window_width = self.saved_dicom['current_window_width']
+        self.dicom_image.min_value = self.saved_dicom['min_value']
+        self.dicom_image.max_value = self.saved_dicom['max_value']
+        self.dicom_image.rows = self.saved_dicom['rows']
+        self.dicom_image.cols = self.saved_dicom['cols']
+        
+        self.is_temp_displaying = False
+        self.saved_dicom = None
+        self._update_display()
+        self._update_window_info()
+
 
 class DicomViewer:
     def __init__(self, root):
@@ -375,9 +434,10 @@ class DicomViewer:
             cursor='hand2'
         )
         self.arrow_left_label.pack(expand=True)
-        self.arrow_left_label.bind('<Button-1>', self._on_arrow_left_click)
+        self.arrow_left_label.bind('<Button-1>', self._on_arrow_left_press)
+        self.arrow_left_label.bind('<ButtonRelease-1>', self._on_arrow_left_release)
+        self.arrow_left_label.bind('<Leave>', self._on_arrow_left_leave)
         self.arrow_left_label.bind('<Enter>', lambda e: self.arrow_left_label.config(fg='#7fc4ff'))
-        self.arrow_left_label.bind('<Leave>', lambda e: self.arrow_left_label.config(fg='#4a9eff'))
         
         self.arrow_right_frame = tk.Frame(self.middle_frame, bg='#1e1e1e')
         self.arrow_right_frame.pack(side=tk.BOTTOM, fill=tk.BOTH, expand=True)
@@ -391,13 +451,14 @@ class DicomViewer:
             cursor='hand2'
         )
         self.arrow_right_label.pack(expand=True)
-        self.arrow_right_label.bind('<Button-1>', self._on_arrow_right_click)
+        self.arrow_right_label.bind('<Button-1>', self._on_arrow_right_press)
+        self.arrow_right_label.bind('<ButtonRelease-1>', self._on_arrow_right_release)
+        self.arrow_right_label.bind('<Leave>', self._on_arrow_right_leave)
         self.arrow_right_label.bind('<Enter>', lambda e: self.arrow_right_label.config(fg='#7fc4ff'))
-        self.arrow_right_label.bind('<Leave>', lambda e: self.arrow_right_label.config(fg='#4a9eff'))
         
         self.hint_label = tk.Label(
             self.middle_frame,
-            text='点击箭头\n复制图像',
+            text='按住箭头\n临时对比',
             bg='#1e1e1e',
             fg='lightgray',
             font=('Arial', 10),
@@ -405,19 +466,47 @@ class DicomViewer:
         )
         self.hint_label.pack(side=tk.TOP, pady=10)
 
-    def _on_arrow_left_click(self, event):
-        if self.right_panel.dicom_image.image_array is not None:
-            self.left_panel.copy_from(self.right_panel)
-            self._update_status('已将对比图复制到原图区域')
-        else:
-            messagebox.showwarning('警告', '对比图区域没有可复制的图像')
+    def _on_arrow_left_press(self, event):
+        if self.right_panel.dicom_image.image_array is None:
+            self._update_status('对比图区域没有可对比的图像')
+            return
+        if self.left_panel.dicom_image.image_array is None:
+            self._update_status('原图区域没有图像')
+            return
+        
+        if self.left_panel.temp_display_from(self.right_panel):
+            self.arrow_left_label.config(fg='#ff6b6b')
+            self._update_status('按住中：正在对比图区域查看对比图 - 松开恢复')
 
-    def _on_arrow_right_click(self, event):
-        if self.left_panel.dicom_image.image_array is not None:
-            self.right_panel.copy_from(self.left_panel)
-            self._update_status('已将原图复制到对比图区域')
-        else:
-            messagebox.showwarning('警告', '原图区域没有可复制的图像')
+    def _on_arrow_left_release(self, event):
+        self.left_panel.restore_original_display()
+        self.arrow_left_label.config(fg='#4a9eff')
+        self._update_status('已恢复原图显示')
+
+    def _on_arrow_left_leave(self, event):
+        self.left_panel.restore_original_display()
+        self.arrow_left_label.config(fg='#4a9eff')
+
+    def _on_arrow_right_press(self, event):
+        if self.left_panel.dicom_image.image_array is None:
+            self._update_status('原图区域没有可对比的图像')
+            return
+        if self.right_panel.dicom_image.image_array is None:
+            self._update_status('对比图区域没有图像')
+            return
+        
+        if self.right_panel.temp_display_from(self.left_panel):
+            self.arrow_right_label.config(fg='#ff6b6b')
+            self._update_status('按住中：正在对比图区域查看原图 - 松开恢复')
+
+    def _on_arrow_right_release(self, event):
+        self.right_panel.restore_original_display()
+        self.arrow_right_label.config(fg='#4a9eff')
+        self._update_status('已恢复对比图显示')
+
+    def _on_arrow_right_leave(self, event):
+        self.right_panel.restore_original_display()
+        self.arrow_right_label.config(fg='#4a9eff')
 
     def _create_status_bar(self):
         self.status_frame = tk.Frame(self.root, bg='#2b2b2b', height=30)
@@ -435,7 +524,7 @@ class DicomViewer:
         
         self.help_hint = tk.Label(
             self.status_frame,
-            text='操作提示: 鼠标拖动调节窗宽(左右)/窗位(上下) | 悬停显示像素值',
+            text='操作提示: 拖动调节窗宽(左右)/窗位(上下) | 悬停显像素 | 按住箭头临时对比',
             bg='#2b2b2b',
             fg='#888888',
             font=('Arial', 9),
@@ -470,9 +559,10 @@ class DicomViewer:
 - 鼠标悬停在图像上时，状态栏会显示当前像素值
 
 【对比功能】
-- 点击中间的箭头按钮复制图像：
-  → 箭头：将原图复制到对比图区域
-  ← 箭头：将对比图复制到原图区域
+- 按住中间的箭头按钮临时显示对比：
+  → 箭头（按住）：在对比图区域临时显示原图，松开恢复
+  ← 箭头（按住）：在原图区域临时显示对比图，松开恢复
+- 鼠标离开箭头按钮也会自动恢复原显示
 
 【快捷键】
 - 无特殊快捷键，所有操作通过鼠标完成'''
