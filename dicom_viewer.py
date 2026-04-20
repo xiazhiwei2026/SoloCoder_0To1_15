@@ -181,6 +181,8 @@ class ImagePanel:
             self.pan_offset_x += dx
             self.pan_offset_y += dy
             
+            self._clamp_pan_offset()
+            
             if self.on_pan_callback:
                 self.on_pan_callback(dx, dy, self)
             elif self.sibling_panel and not self.sibling_panel.is_panning:
@@ -393,13 +395,47 @@ class ImagePanel:
         if self.dicom_image.image_array is None:
             return
         self.zoom_level = max(0.1, min(10.0, zoom_level))
+        self._clamp_pan_offset()
         self._update_display()
+
+    def _clamp_pan_offset(self):
+        if self.dicom_image.image_array is None:
+            return
+        
+        canvas_width = self.canvas.winfo_width()
+        canvas_height = self.canvas.winfo_height()
+        
+        if canvas_width <= 1 or canvas_height <= 1:
+            return
+        
+        effective_scale = self.base_scale_factor * self.zoom_level
+        
+        display_width = self.cols * effective_scale
+        display_height = self.rows * effective_scale
+        
+        if display_width <= canvas_width:
+            min_offset_x = -(canvas_width - display_width) / 2.0
+            max_offset_x = (canvas_width - display_width) / 2.0
+        else:
+            min_offset_x = -(display_width - canvas_width) / 2.0
+            max_offset_x = (display_width - canvas_width) / 2.0
+        
+        if display_height <= canvas_height:
+            min_offset_y = -(canvas_height - display_height) / 2.0
+            max_offset_y = (canvas_height - display_height) / 2.0
+        else:
+            min_offset_y = -(display_height - canvas_height) / 2.0
+            max_offset_y = (display_height - canvas_height) / 2.0
+        
+        self.pan_offset_x = max(min_offset_x, min(max_offset_x, self.pan_offset_x))
+        self.pan_offset_y = max(min_offset_y, min(max_offset_y, self.pan_offset_y))
 
     def set_pan_offset(self, pan_x, pan_y):
         if self.dicom_image.image_array is None:
             return
         self.pan_offset_x = pan_x
         self.pan_offset_y = pan_y
+        self._clamp_pan_offset()
         self._update_display()
 
     def copy_from(self, other_panel):
